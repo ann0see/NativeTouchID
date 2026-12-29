@@ -64,9 +64,6 @@ public:
 
     void setMatchHint(uint32_t uid) override;
 
-    bool handleControlCommand(const std::string &cmd,
-                              const std::string &arg,
-                              std::string &replyOut) override;
 
     static uint8_t calcCRC8(const uint8_t *data, size_t len);
     static uint32_t calcCRC32(const uint8_t *data, size_t len);
@@ -138,7 +135,6 @@ private:
     uint8_t maxStoredPrints_ {20};
     uint8_t enrolledCount_ {0};
     uint32_t lastMatchUid_ {0};
-    std::atomic<uint8_t> ledRequest_ {0};  // 0=none, 1=white, 2=red
     uint64_t ledLastWhiteNs_ {0};
     uint64_t ledWhiteAfterRedNs_ {0};
     bool ledGreenActive_ {false};
