@@ -1020,11 +1020,19 @@ void NTIDGoodixMocSensor::runMatch(uint64_t opId) {
         ledGreenActive_ = true;
     }
     auto disarmShield = [this]() { (void)setPowerButtonShield(false); };
+    auto restoreIdleLed = [this]() {
+        (void)setLedPayload(kLedWhite);
+        ledGreenActive_ = false;
+        ledWhiteAfterRedNs_ = 0;
+        ledLastWhiteNs_ = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    };
 
     const uint8_t capParam[3] {0x01U, sensorCfg_[10], sensorCfg_[11]};
     std::vector<uint8_t> capBody;
     std::string err;
     if (!sendCommand(kCmdCaptureData, kSubDefault, capParam, sizeof(capParam), capBody, true, opId, &err)) {
+        if (activeOpId_.load() != opId || stopWorker_.load() || sleepRequested_.load())
+            restoreIdleLed();
         disarmShield();
         if (activeOpId_.load() == opId && !stopWorker_.load() && !sleepRequested_.load()) {
             logMsg("match capture error: %s", err.c_str());
@@ -1034,6 +1042,7 @@ void NTIDGoodixMocSensor::runMatch(uint64_t opId) {
     }
 
     if (activeOpId_.load() != opId) {
+        restoreIdleLed();
         disarmShield();
         return;
     }
@@ -1054,6 +1063,8 @@ void NTIDGoodixMocSensor::runMatch(uint64_t opId) {
         (void)waitForFingerUp(opId);
         if (callbacks_.onFingerUp)
             callbacks_.onFingerUp();
+        if (activeOpId_.load() != opId)
+            restoreIdleLed();
         disarmShield();
         return;
     }
@@ -1063,6 +1074,7 @@ void NTIDGoodixMocSensor::runMatch(uint64_t opId) {
     if (!sendCommand(kCmdIdentify, kSubDefault, nonce, sizeof(nonce), idBody, false, opId, &err) || idBody.empty()) {
         if (callbacks_.onFingerUp)
             callbacks_.onFingerUp();
+        restoreIdleLed();
         disarmShield();
         if (activeOpId_.load() == opId && !stopWorker_.load() && !sleepRequested_.load()) {
             logMsg("identify error: %s", err.c_str());
@@ -1074,6 +1086,7 @@ void NTIDGoodixMocSensor::runMatch(uint64_t opId) {
     if (activeOpId_.load() != opId) {
         if (callbacks_.onFingerUp)
             callbacks_.onFingerUp();
+        restoreIdleLed();
         disarmShield();
         return;
     }
