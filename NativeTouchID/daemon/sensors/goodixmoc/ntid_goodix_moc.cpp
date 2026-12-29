@@ -1133,17 +1133,9 @@ void NTIDGoodixMocSensor::workerLoop() {
         // Keep the Windows Hello white idle LED asserted between operations;
         // never touch USB while a capture/identify is running.
         const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        bool wantWhite = false;
-        if (ledWhiteAfterRedNs_ && now < ledWhiteAfterRedNs_) {
-            wantWhite = false;  // let the red failure blink finish without white mixing in
-        } else if (ledWhiteAfterRedNs_ && now >= ledWhiteAfterRedNs_) {
-            wantWhite = true;
+        if (ledWhiteAfterRedNs_ && now >= ledWhiteAfterRedNs_ && activeOpId_.load() == 0) {
             ledWhiteAfterRedNs_ = 0;
             ledGreenActive_ = false;
-        } else if (!ledGreenActive_ && now - ledLastWhiteNs_ >= 1000000000ULL) {
-            wantWhite = true;
-        }
-        if (wantWhite && activeOpId_.load() == 0) {
             std::unique_lock<std::mutex> lock(usbMutex_, std::try_to_lock);
             if (lock.owns_lock() && usb_.isOpen()) {
                 (void)setLedPayload(kLedWhite);
