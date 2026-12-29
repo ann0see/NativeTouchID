@@ -679,8 +679,6 @@ int32_t NTIDBridgeResponder::handleBMCommand(const uint8_t *inBuf,
                 blob.data = targetRec->templateBlob;
                 targetGallery.push_back(std::move(blob));
             }
-            if (sensor_)
-                sensor_->setMatchHint(activeExtendEnrollUID_);
             if (sensor_ && !sensor_->startMatch(activeOpId_, targetGallery, true, true, nullptr)) {
                 resetActiveOp();
                 return -1;
@@ -697,8 +695,6 @@ int32_t NTIDBridgeResponder::handleBMCommand(const uint8_t *inBuf,
             if (activeAcmLen_ > 0)
                 memcpy(activeAcmContext_, init.acmContext, activeAcmLen_);
             auto gallery = store_->identityBlobsForMatch(activeMatchUID_);
-            if (sensor_)
-                sensor_->setMatchHint(activeMatchUID_);
             if (sensor_ && !sensor_->startMatch(activeOpId_, gallery, false, true, nullptr)) {
                 resetActiveOp();
                 return -1;

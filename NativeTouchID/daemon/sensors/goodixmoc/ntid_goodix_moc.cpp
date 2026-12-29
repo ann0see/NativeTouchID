@@ -520,10 +520,6 @@ bool NTIDGoodixMocSensor::setPowerButtonShield(bool enable) {
     return true;
 }
 
-void NTIDGoodixMocSensor::setMatchHint(uint32_t uid) {
-    lastMatchUid_ = uid;
-}
-
 bool NTIDGoodixMocSensor::setLedPayload(const uint8_t payload[16]) {
     if (!usb_.isOpen())
         return false;
@@ -675,6 +671,9 @@ bool NTIDGoodixMocSensor::initHardware(std::string *errorOut) {
     serial_ = serialBuf;
 
     (void)setLedPayload(kLedWhite);
+    ledGreenActive_ = false;
+    ledWhiteAfterRedNs_ = 0;
+    ledLastWhiteNs_ = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     logMsg("ready pid=0x%04x fw=%s enrolled=%u/%u stages=%u",
            productID_,
            fwVersion_.c_str(),
@@ -1011,28 +1010,16 @@ void NTIDGoodixMocSensor::runEnroll(uint64_t opId) {
 
 void NTIDGoodixMocSensor::runMatch(uint64_t opId) {
     std::lock_guard<std::mutex> lock(usbMutex_);
-    // Interactive lock-screen match: power-button shield + green "want fingerprint".
-    // Background match-any-user poll: white idle (green off, shield off).
-    const bool interactive = (lastMatchUid_ != 0U && lastMatchUid_ != 0xFFFFFFFFU);
+    // Every match is a real prompt (Fast User Switching Touch ID is disabled):
+    // power-button shield on during capture, green while waiting.
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     const bool redAlert = ledWhiteAfterRedNs_ && now < ledWhiteAfterRedNs_;
-    if (interactive) {
-        (void)setPowerButtonShield(true);
-        if (!redAlert && !ledGreenActive_) {
-            (void)setLedPayload(kLedGreen);
-            ledGreenActive_ = true;
-        }
-    } else {
-        if (!redAlert) {
-            (void)setLedPayload(kLedWhite);
-            ledWhiteAfterRedNs_ = 0;
-            ledGreenActive_ = false;
-        }
+    (void)setPowerButtonShield(true);
+    if (!redAlert && !ledGreenActive_) {
+        (void)setLedPayload(kLedGreen);
+        ledGreenActive_ = true;
     }
-    auto disarmShield = [this, interactive]() {
-        if (interactive)
-            (void)setPowerButtonShield(false);
-    };
+    auto disarmShield = [this]() { (void)setPowerButtonShield(false); };
 
     const uint8_t capParam[3] {0x01U, sensorCfg_[10], sensorCfg_[11]};
     std::vector<uint8_t> capBody;
@@ -1126,21 +1113,16 @@ void NTIDGoodixMocSensor::runMatch(uint64_t opId) {
         (void)waitForFingerUp(opId);
     if (callbacks_.onFingerUp)
         callbacks_.onFingerUp();
-    if (!matched && interactive) {
+    const uint64_t nowEnd = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (matched) {
+        (void)setLedPayload(kLedWhite);
+        ledLastWhiteNs_ = nowEnd;
+        ledWhiteAfterRedNs_ = 0;
+        ledGreenActive_ = false;
+    } else {
         (void)setLedPayload(kLedRed);
         ledGreenActive_ = false;
-        ledWhiteAfterRedNs_ = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 2000000000ULL;
-    }
-    // Background/unlocked match: assert white AFTER capture so the sensor's
-    // capture-time green "waiting" shimmer does not linger.
-    if (!interactive) {
-        const uint64_t nowEnd = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        if (!ledWhiteAfterRedNs_ || nowEnd >= ledWhiteAfterRedNs_) {
-            (void)setLedPayload(kLedWhite);
-            ledLastWhiteNs_ = nowEnd;
-            ledWhiteAfterRedNs_ = 0;
-            ledGreenActive_ = false;
-        }
+        ledWhiteAfterRedNs_ = nowEnd + 2000000000ULL;
     }
     disarmShield();
 }
@@ -1161,8 +1143,7 @@ void NTIDGoodixMocSensor::workerLoop() {
         } else if (!ledGreenActive_ && now - ledLastWhiteNs_ >= 1000000000ULL) {
             wantWhite = true;
         }
-        if (wantWhite && activeOpId_.load() == 0 &&
-            (lastMatchUid_ == 0U || lastMatchUid_ == 0xFFFFFFFFU)) {
+        if (wantWhite && activeOpId_.load() == 0) {
             std::unique_lock<std::mutex> lock(usbMutex_, std::try_to_lock);
             if (lock.owns_lock() && usb_.isOpen()) {
                 (void)setLedPayload(kLedWhite);
