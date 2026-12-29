@@ -62,6 +62,12 @@ public:
                            std::string &outputOut,
                            std::string *errorOut = nullptr) const override;
 
+    void setMatchHint(uint32_t uid) override;
+
+    bool handleControlCommand(const std::string &cmd,
+                              const std::string &arg,
+                              std::string &replyOut) override;
+
     static uint8_t calcCRC8(const uint8_t *data, size_t len);
     static uint32_t calcCRC32(const uint8_t *data, size_t len);
     static bool buildPacket(uint8_t cmd0,
@@ -110,6 +116,8 @@ private:
                      uint64_t opId,
                      std::string *errorOut = nullptr);
     bool setPowerButtonShield(bool enable);
+    // Caller must hold usbMutex_. Windows Hello 0xE9/0x00 16-byte LED command.
+    bool setLedPayload(const uint8_t payload[16]);
     bool waitForFingerUp(uint64_t opId);
     bool queryFingerList(std::vector<TemplateEntry> &listOut, std::string *errorOut = nullptr);
     bool deleteEncodedTemplate(const std::vector<uint8_t> &encodedFid, std::string *errorOut = nullptr);
@@ -129,6 +137,11 @@ private:
     uint32_t maxEnrollStages_ {8};
     uint8_t maxStoredPrints_ {20};
     uint8_t enrolledCount_ {0};
+    uint32_t lastMatchUid_ {0};
+    std::atomic<uint8_t> ledRequest_ {0};  // 0=none, 1=white, 2=red
+    uint64_t ledLastWhiteNs_ {0};
+    uint64_t ledWhiteAfterRedNs_ {0};
+    bool ledGreenActive_ {false};
     bool powerShieldOn_ {false};
     std::string fwVersion_;
     std::string serial_;

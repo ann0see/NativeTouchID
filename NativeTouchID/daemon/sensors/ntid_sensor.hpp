@@ -107,6 +107,9 @@ public:
     virtual bool startPresenceDetect(uint64_t opId, std::string *errorOut = nullptr) = 0;
     virtual void cancelOperation(uint64_t opId) = 0;
 
+    // Hint from BiometricKit about which uid the match is for (0xffffffff = match any user / background).
+    virtual void setMatchHint(uint32_t) {}
+
     virtual void onIdentityRemoved(uint32_t uid, const uint8_t uuid[16], const std::vector<uint8_t> &templateBlob) {
         (void)uid;
         (void)uuid;

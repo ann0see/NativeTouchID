@@ -51,6 +51,11 @@ static constexpr uint8_t kCmdFingerMode = 0xB0U;
 static constexpr uint8_t kCmdUpdateConfig = 0xC0U;
 static constexpr uint8_t kCmdGetVersion = 0xD0U;
 static constexpr uint8_t kCmdPowerBtnShield = 0xE0U;
+static constexpr uint8_t kCmdLed = 0xE9U;  // Windows Hello indicator command (16-byte payload)
+static constexpr uint8_t kCmdB3 = 0xB3U;  // Windows Hello post-finger-up indicator reset
+static constexpr uint8_t kLedWhite[16] = {0x02, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03, 0, 0, 0};
+static constexpr uint8_t kLedRed[16]   = {0x00, 0x02, 0, 0, 0, 0, 0, 0, 0x03, 0, 0, 0, 0x03, 0, 0, 0};
+static constexpr uint8_t kLedGreen[16] = {0x01, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03, 0, 0, 0};
 
 static constexpr uint8_t kSubDefault = 0x00U;
 static constexpr uint8_t kSubDeleteAll = 0x01U;
@@ -439,21 +444,31 @@ bool NTIDGoodixMocSensor::sendCommand(uint8_t cmd0,
                                       uint64_t opId,
                                       std::string *errorOut) {
     respBodyOut.clear();
-    std::vector<uint8_t> pkg;
-    if (!buildPacket(cmd0, cmd1, seq_++, payload, payloadLen, pkg)) {
-        if (errorOut)
-            *errorOut = "failed to build Goodix MOC packet";
-        return false;
-    }
-    if (!usb_.bulkWrite(pkg.data(), pkg.size(), kCmdTimeoutMs, errorOut))
-        return false;
-
+    // A previous aborted command can leave a stale ACK/data packet in the IN
+    // pipe (e.g. the 0xE0 shield ACK arriving when we expect the 0xA2 capture ACK).
+    // Flush before each command and retry the ACK once.
+    usb_.drainInEndpoint(10U, 16U);
+    bool acked = false;
     uint8_t ackCmd0 = 0;
     uint8_t ackCmd1 = 0;
     std::vector<uint8_t> ackBody;
-    if (!readPacket(kAckTimeoutMs, ackCmd0, ackCmd1, ackBody, nullptr, errorOut))
-        return false;
-    if (ackCmd0 != kCmdRespAck || ackBody.size() < 2U || ackBody[1] != cmd0) {
+    for (int attempt = 0; attempt < 2 && !acked; attempt++) {
+        std::vector<uint8_t> pkg;
+        if (!buildPacket(cmd0, cmd1, seq_++, payload, payloadLen, pkg)) {
+            if (errorOut)
+                *errorOut = "failed to build Goodix MOC packet";
+            return false;
+        }
+        if (!usb_.bulkWrite(pkg.data(), pkg.size(), kCmdTimeoutMs, errorOut))
+            return false;
+        if (readPacket(kAckTimeoutMs, ackCmd0, ackCmd1, ackBody, nullptr, errorOut) &&
+            ackCmd0 == kCmdRespAck && ackBody.size() >= 2U && ackBody[1] == cmd0) {
+            acked = true;
+        } else {
+            usb_.drainInEndpoint(20U, 16U);
+        }
+    }
+    if (!acked) {
         if (errorOut) {
             char msg[96];
             snprintf(msg,
@@ -496,13 +511,40 @@ bool NTIDGoodixMocSensor::sendCommand(uint8_t cmd0,
 bool NTIDGoodixMocSensor::setPowerButtonShield(bool enable) {
     if (!usb_.isOpen())
         return false;
+    usb_.drainInEndpoint(10U, 16U);
     std::vector<uint8_t> resp;
-    if (!sendCommand(kCmdPowerBtnShield, enable ? kSubShieldOn : kSubShieldOff, nullptr, 0, resp, false, 0, nullptr))
+    std::string cmdErr;
+    const bool sent = sendCommand(
+        kCmdPowerBtnShield, enable ? kSubShieldOn : kSubShieldOff, nullptr, 0, resp, false, 0, &cmdErr);
+    logMsg("shield %s sent=%d resp=0x%02x len=%zu bytes=%02x %02x %02x %02x err=%s",
+           enable ? "on" : "off",
+           sent ? 1 : 0,
+           resp.empty() ? 0xFFU : resp[0],
+           resp.size(),
+           resp.size() > 0 ? resp[0] : 0,
+           resp.size() > 1 ? resp[1] : 0,
+           resp.size() > 2 ? resp[2] : 0,
+           resp.size() > 3 ? resp[3] : 0,
+           cmdErr.c_str());
+    if (!sent)
         return false;
     if (resp.empty() || resp[0] >= kGxFailed)
         return false;
     powerShieldOn_ = enable;
     return true;
+}
+
+void NTIDGoodixMocSensor::setMatchHint(uint32_t uid) {
+    lastMatchUid_ = uid;
+}
+
+bool NTIDGoodixMocSensor::setLedPayload(const uint8_t payload[16]) {
+    if (!usb_.isOpen())
+        return false;
+    std::vector<uint8_t> resp;
+    if (!sendCommand(kCmdLed, kSubDefault, payload, 16U, resp, false, 0, nullptr))
+        return false;
+    return !resp.empty() && resp[0] < kGxFailed;
 }
 
 bool NTIDGoodixMocSensor::waitForFingerUp(uint64_t opId) {
@@ -646,6 +688,19 @@ bool NTIDGoodixMocSensor::initHardware(std::string *errorOut) {
     snprintf(serialBuf, sizeof(serialBuf), "GDXMOC-%04X-%08X", productID_, usb_.locationID());
     serial_ = serialBuf;
 
+    {
+        uint8_t dummy = 0;
+        std::vector<uint8_t> modeBody;
+        std::string modeErr;
+        const bool ok = sendCommand(kCmdFingerMode, 0x00U, &dummy, 1U, modeBody, false, 0, &modeErr);
+        logMsg("finger-mode(get) ok=%d bytes=%02x %02x %02x err=%s",
+               ok ? 1 : 0,
+               modeBody.size() > 0 ? modeBody[0] : 0,
+               modeBody.size() > 1 ? modeBody[1] : 0,
+               modeBody.size() > 2 ? modeBody[2] : 0,
+               modeErr.c_str());
+    }
+    (void)setLedPayload(kLedWhite);
     logMsg("ready pid=0x%04x fw=%s enrolled=%u/%u stages=%u",
            productID_,
            fwVersion_.c_str(),
@@ -656,8 +711,9 @@ bool NTIDGoodixMocSensor::initHardware(std::string *errorOut) {
 }
 
 void NTIDGoodixMocSensor::shutdownHardware() {
-    if (powerShieldOn_)
-        (void)setPowerButtonShield(false);
+    // Always attempt to disarm: an aborted enroll/match can leave the shield
+    // (green LED) on even when powerShieldOn_ never became true.
+    (void)setPowerButtonShield(false);
     usb_.close();
 }
 
@@ -981,8 +1037,28 @@ void NTIDGoodixMocSensor::runEnroll(uint64_t opId) {
 
 void NTIDGoodixMocSensor::runMatch(uint64_t opId) {
     std::lock_guard<std::mutex> lock(usbMutex_);
-    (void)setPowerButtonShield(true);
-    auto disarmShield = [this]() { (void)setPowerButtonShield(false); };
+    // Interactive lock-screen match: power-button shield + green "want fingerprint".
+    // Background match-any-user poll: white idle (green off, shield off).
+    const bool interactive = (lastMatchUid_ != 0U && lastMatchUid_ != 0xFFFFFFFFU);
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const bool redAlert = ledWhiteAfterRedNs_ && now < ledWhiteAfterRedNs_;
+    if (interactive) {
+        (void)setPowerButtonShield(true);
+        if (!redAlert && !ledGreenActive_) {
+            (void)setLedPayload(kLedGreen);
+            ledGreenActive_ = true;
+        }
+    } else {
+        if (!redAlert) {
+            (void)setLedPayload(kLedWhite);
+            ledWhiteAfterRedNs_ = 0;
+            ledGreenActive_ = false;
+        }
+    }
+    auto disarmShield = [this, interactive]() {
+        if (interactive)
+            (void)setPowerButtonShield(false);
+    };
 
     const uint8_t capParam[3] {0x01U, sensorCfg_[10], sensorCfg_[11]};
     std::vector<uint8_t> capBody;
@@ -1069,19 +1145,62 @@ void NTIDGoodixMocSensor::runMatch(uint64_t opId) {
         }
     }
 
-    if (!matched && callbacks_.onNoMatch)
-        callbacks_.onNoMatch(opId);
+    if (!matched) {
+        ledRequest_.store(2);
+        if (callbacks_.onNoMatch)
+            callbacks_.onNoMatch(opId);
+    }
 
     if (!matched && activeOpId_.load() == opId)
         (void)waitForFingerUp(opId);
     if (callbacks_.onFingerUp)
         callbacks_.onFingerUp();
+    if (!matched && interactive) {
+        (void)setLedPayload(kLedRed);
+        ledGreenActive_ = false;
+        ledWhiteAfterRedNs_ = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 2000000000ULL;
+        ledRequest_.store(0);
+    }
+    // Background/unlocked match: assert white AFTER capture so the sensor's
+    // capture-time green "waiting" shimmer does not linger.
+    if (!interactive) {
+        (void)setLedPayload(kLedWhite);
+        ledLastWhiteNs_ = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        ledGreenActive_ = false;
+    }
     disarmShield();
 }
 
 void NTIDGoodixMocSensor::workerLoop() {
     uint32_t backoffMs = 250U;
     while (!stopWorker_.load()) {
+        // Keep the Windows Hello white idle LED asserted between operations;
+        // never touch USB while a capture/identify is running.
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint8_t want = ledRequest_.exchange(0);
+        if (ledWhiteAfterRedNs_ && now < ledWhiteAfterRedNs_) {
+            want = 0;  // let the red failure blink finish without white mixing in
+        } else if (want == 0 && ledWhiteAfterRedNs_ && now >= ledWhiteAfterRedNs_) {
+            want = 1;
+            ledWhiteAfterRedNs_ = 0;
+            ledGreenActive_ = false;
+        } else if (want == 0 && !ledGreenActive_ && now - ledLastWhiteNs_ >= 1000000000ULL) {
+            want = 1;
+        }
+        if (want && activeOpId_.load() == 0 &&
+            (lastMatchUid_ == 0U || lastMatchUid_ == 0xFFFFFFFFU)) {
+            std::unique_lock<std::mutex> lock(usbMutex_, std::try_to_lock);
+            if (lock.owns_lock() && usb_.isOpen()) {
+                if (want == 2) {
+                    (void)setLedPayload(kLedRed);
+                    ledWhiteAfterRedNs_ = now + 1200000000ULL;
+                } else {
+                    (void)setLedPayload(kLedWhite);
+                    ledLastWhiteNs_ = now;
+                    ledWhiteAfterRedNs_ = 0;
+                }
+            }
+        }
         if (sleepRequested_.load()) {
             {
                 std::lock_guard<std::mutex> lock(usbMutex_);
@@ -1160,12 +1279,96 @@ bool NTIDGoodixMocSensor::probeHardwareSummary(std::string &summaryOut, std::str
     return true;
 }
 
+static bool parseHex16(const std::string &hex, std::vector<uint8_t> &out) {
+    if (hex.size() != 32U)
+        return false;
+    out.clear();
+    for (size_t i = 0; i < 16U; i++) {
+        unsigned int v = 0;
+        if (sscanf(hex.c_str() + i * 2U, "%2x", &v) != 1)
+            return false;
+        out.push_back(static_cast<uint8_t>(v));
+    }
+    return true;
+}
+
+bool NTIDGoodixMocSensor::handleControlCommand(const std::string &cmd,
+                                               const std::string &arg,
+                                               std::string &replyOut) {
+    if (cmd != "led")
+        return false;
+    std::vector<uint8_t> payload;
+    if (arg == "idle") {
+        std::vector<uint8_t> b3resp;
+        std::string b3err;
+        const uint8_t dummy = 0;
+        (void)sendCommand(kCmdB3, 0x02U, &dummy, 1U, b3resp, false, 0, &b3err);
+        payload.assign(kLedWhite, kLedWhite + 16);
+        std::vector<uint8_t> resp;
+        std::string err;
+        const bool ok = usb_.isOpen() &&
+                        sendCommand(kCmdLed, kSubDefault, payload.data(), payload.size(), resp, false, 0, &err) &&
+                        !resp.empty() && resp[0] < kGxFailed;
+        char buf[200];
+        snprintf(buf, sizeof(buf), "led idle b3=0x%02x e9=0x%02x ok=%d err=%s\n",
+                 b3resp.empty() ? 0xFFU : b3resp[0],
+                 resp.empty() ? 0xFFU : resp[0],
+                 ok ? 1 : 0,
+                 err.c_str());
+        replyOut = buf;
+        return true;
+    }
+    if (arg == "green" || arg == "wait") {
+        payload = {0x01, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03, 0, 0, 0};
+    } else if (arg == "white" || arg == "idle") {
+        payload = {0x02, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03, 0, 0, 0};
+    } else if (arg == "red" || arg == "fail") {
+        payload = {0x00, 0x04, 0, 0, 0, 0, 0, 0, 0x03, 0, 0, 0, 0x03, 0, 0, 0};
+    } else if (arg.rfind("raw=", 0) == 0 && parseHex16(arg.substr(4), payload)) {
+        // raw 16-byte payload
+    } else {
+        replyOut = "usage: led green|white|red|raw=<32 hex chars>\n";
+        return true;
+    }
+    std::unique_lock<std::mutex> lock(usbMutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        replyOut = "led busy: match in progress\n";
+        return true;
+    }
+    std::vector<uint8_t> resp;
+    std::string err;
+    const bool ok = usb_.isOpen() &&
+                    sendCommand(kCmdLed, kSubDefault, payload.data(), payload.size(), resp, false, 0, &err) &&
+                    !resp.empty() && resp[0] < kGxFailed;
+    char buf[160];
+    snprintf(buf,
+             sizeof(buf),
+             "led %s ok=%d resp=0x%02x err=%s\n",
+             arg.c_str(),
+             ok ? 1 : 0,
+             resp.empty() ? 0xFFU : resp[0],
+             err.c_str());
+    replyOut = buf;
+    return true;
+}
+
 bool NTIDGoodixMocSensor::runStandaloneTool(const std::string &tool,
-                                            const std::string &,
+                                            const std::string &arg,
                                             std::string &outputOut,
                                             std::string *errorOut) const {
     if (tool == "probe" || tool == "status" || tool == "version")
         return probeHardwareSummary(outputOut, errorOut);
+
+    if (tool == "led") {
+        NTIDGoodixMocSensor tmp;
+        if (!tmp.initHardware(errorOut))
+            return false;
+        std::string reply;
+        const bool ok = tmp.handleControlCommand("led", arg, reply);
+        tmp.usb_.close();
+        outputOut = reply;
+        return ok;
+    }
 
     if (tool == "reset") {
         NTIDGoodixMocSensor tmp;
@@ -1186,6 +1389,6 @@ bool NTIDGoodixMocSensor::runStandaloneTool(const std::string &tool,
     }
 
     if (errorOut)
-        *errorOut = "supported Goodix MOC tools: probe, status, reset";
+        *errorOut = "supported Goodix MOC tools: probe, status, reset, led";
     return false;
 }
